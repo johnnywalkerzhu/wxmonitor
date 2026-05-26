@@ -1,0 +1,8 @@
+env.local
+*.env
+__pycache__/
+*.py[cod]
+data/*.sqlite
+data/*.sqlite-*
+data/downloads/*
+data/server.*.log
