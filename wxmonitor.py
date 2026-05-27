@@ -138,6 +138,10 @@ def init_db(conn):
         CREATE TABLE IF NOT EXISTS ai_analyses (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             batch_id INTEGER NOT NULL,
+            monitor_object TEXT NOT NULL DEFAULT '第3种人',
+            monitor_scope TEXT NOT NULL DEFAULT '公众号',
+            start_date TEXT,
+            end_date TEXT,
             model TEXT NOT NULL,
             article_count INTEGER NOT NULL,
             analysis TEXT NOT NULL,
@@ -160,12 +164,17 @@ def init_db(conn):
     ensure_column(conn, "article_metrics_current", "monitor_scope", "TEXT NOT NULL DEFAULT '公众号'")
     ensure_column(conn, "article_metric_snapshots", "monitor_object", "TEXT NOT NULL DEFAULT '第3种人'")
     ensure_column(conn, "article_metric_snapshots", "monitor_scope", "TEXT NOT NULL DEFAULT '公众号'")
+    ensure_column(conn, "ai_analyses", "monitor_object", "TEXT NOT NULL DEFAULT '第3种人'")
+    ensure_column(conn, "ai_analyses", "monitor_scope", "TEXT NOT NULL DEFAULT '公众号'")
+    ensure_column(conn, "ai_analyses", "start_date", "TEXT")
+    ensure_column(conn, "ai_analyses", "end_date", "TEXT")
     conn.executescript(
         """
         CREATE INDEX IF NOT EXISTS idx_articles_object_scope ON articles(monitor_object, monitor_scope);
         CREATE INDEX IF NOT EXISTS idx_batches_object_scope ON import_batches(monitor_object, monitor_scope);
         CREATE INDEX IF NOT EXISTS idx_current_object_scope ON article_metrics_current(monitor_object, monitor_scope);
         CREATE INDEX IF NOT EXISTS idx_snapshot_object_scope ON article_metric_snapshots(monitor_object, monitor_scope);
+        CREATE INDEX IF NOT EXISTS idx_ai_object_scope ON ai_analyses(monitor_object, monitor_scope);
         """
     )
     conn.commit()
@@ -476,6 +485,41 @@ def latest_import_rows(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scop
     return dict(batch), [dict(r) for r in rows]
 
 
+def scoped_rows_for_period(conn, monitor_object, monitor_scope, start="", end=""):
+    init_db(conn)
+    where, params = where_date_between("c", "stat_date", start, end)
+    scope_where, scope_params = where_object_scope("c", monitor_object, monitor_scope)
+    rows = conn.execute(
+        f"""
+        SELECT
+            COALESCE(c.title, a.title) AS title,
+            c.stat_date,
+            a.content_url,
+            c.readers,
+            c.shares,
+            c.follows,
+            c.delivery_read_rate,
+            c.completion_rate
+        FROM article_metrics_current c
+        JOIN articles a ON a.id = c.article_id
+        WHERE 1=1 {where} {scope_where}
+        ORDER BY COALESCE(c.readers, 0) DESC
+        """,
+        params + scope_params,
+    ).fetchall()
+    batch = conn.execute(
+        """
+        SELECT id, monitor_object, monitor_scope, source, imported_at, row_count
+        FROM import_batches
+        WHERE monitor_object=? AND monitor_scope=?
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (monitor_object, monitor_scope),
+    ).fetchone()
+    return dict(batch) if batch else None, [dict(r) for r in rows]
+
+
 def latest_ai_analysis(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scope=DEFAULT_MONITOR_SCOPE):
     init_db(conn)
     row = conn.execute(
@@ -483,6 +527,10 @@ def latest_ai_analysis(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scop
         SELECT
             ai.id,
             ai.batch_id,
+            ai.monitor_object,
+            ai.monitor_scope,
+            ai.start_date,
+            ai.end_date,
             ai.model,
             ai.article_count,
             ai.analysis,
@@ -490,7 +538,7 @@ def latest_ai_analysis(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scop
             b.imported_at AS batch_imported_at
         FROM ai_analyses ai
         JOIN import_batches b ON b.id = ai.batch_id
-        WHERE b.monitor_object=? AND b.monitor_scope=?
+        WHERE ai.monitor_object=? AND ai.monitor_scope=?
         ORDER BY ai.id DESC
         LIMIT 1
         """,
@@ -503,11 +551,15 @@ def save_ai_analysis(conn, result):
     created_at = dt.datetime.now().isoformat(timespec="seconds")
     conn.execute(
         """
-        INSERT INTO ai_analyses(batch_id, model, article_count, analysis, created_at)
-        VALUES(?,?,?,?,?)
+        INSERT INTO ai_analyses(batch_id, monitor_object, monitor_scope, start_date, end_date, model, article_count, analysis, created_at)
+        VALUES(?,?,?,?,?,?,?,?,?)
         """,
         (
             result["batch"]["id"],
+            result["batch"].get("monitor_object", DEFAULT_MONITOR_OBJECT),
+            result["batch"].get("monitor_scope", DEFAULT_MONITOR_SCOPE),
+            result.get("start_date"),
+            result.get("end_date"),
             result["model"],
             result["article_count"],
             result["analysis"],
@@ -553,20 +605,82 @@ def build_ai_prompt(batch, rows):
 """
 
 
-def call_deepseek_analysis(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scope=DEFAULT_MONITOR_SCOPE):
+def top_bottom(rows, key, limit=10):
+    valid = [row for row in rows if row.get(key) is not None]
+    desc = sorted(valid, key=lambda row: row.get(key) or 0, reverse=True)[:limit]
+    asc = sorted(valid, key=lambda row: row.get(key) or 0)[:limit]
+    return desc, asc
+
+
+def slim_video_row(row):
+    return {
+        "视频描述": row["title"],
+        "发布时间": row["stat_date"],
+        "播放量": row["readers"],
+        "分享量": row["shares"],
+        "关注量": row["follows"],
+        "推荐": row["delivery_read_rate"],
+        "完播率_pct": row["completion_rate"],
+        "视频ID": row["content_url"],
+    }
+
+
+def build_video_ai_prompt(batch, rows, start="", end=""):
+    views_top, views_bottom = top_bottom(rows, "readers")
+    follows_top, follows_bottom = top_bottom(rows, "follows")
+    payload = {
+        "分析范围": {
+            "监测对象": batch.get("monitor_object"),
+            "监测范围": "视频号",
+            "文章日期开始": start,
+            "文章日期结束": end,
+            "样本数": len(rows),
+            "最近导入批次": batch,
+        },
+        "播放量前10": [slim_video_row(row) for row in views_top],
+        "播放量倒数10": [slim_video_row(row) for row in views_bottom],
+        "关注量前10": [slim_video_row(row) for row in follows_top],
+        "关注量倒数10": [slim_video_row(row) for row in follows_bottom],
+    }
+    data_json = json.dumps(payload, ensure_ascii=False, indent=2)
+    return f"""你是视频号内容增长分析顾问。请只基于所给数据，分析视频内容描述与播放量、分享量、关注量、推荐、完播率之间的关系。
+
+任务：
+1. 分析“播放量前10”的内容共同点，解释为什么更容易获得播放。
+2. 分析“播放量倒数10”的内容共同点，解释为什么表现低迷。
+3. 分析“关注量前10”的内容共同点，解释为什么更容易带来关注。
+4. 分析“关注量倒数10”的内容共同点，解释为什么关注转化弱。
+5. 对播放高但关注低、播放低但关注高、完播率高但播放低等背离情况做判断。
+6. 给出下一阶段视频号选题、开头3秒、标题/话题标签、视频结构、关注转化设计的具体建议。
+
+注意：
+- 当前内容信息主要来自视频描述和指标，不要假装看过视频正文画面。
+- 输出中文，结构清晰，先给结论，再给证据和建议。
+- 不要逐条复述所有数据。
+
+数据：
+{data_json}
+"""
+
+
+def call_deepseek_analysis(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scope=DEFAULT_MONITOR_SCOPE, start="", end=""):
     env = load_env()
     api_key = env.get("DEEPSEEK_API_KEY") or env.get("DEEPSEEK_API_KEY".lower())
     model = env.get("DEEPSEEK_MODEL", "deepseek-chat")
     if not api_key:
         raise RuntimeError("缺少 DEEPSEEK_API_KEY。请在 env.local 中写入：DEEPSEEK_API_KEY=你的key")
-    batch, rows = latest_import_rows(conn, monitor_object, monitor_scope)
+    if monitor_scope == "视频号":
+        batch, rows = scoped_rows_for_period(conn, monitor_object, monitor_scope, start, end)
+    else:
+        batch, rows = latest_import_rows(conn, monitor_object, monitor_scope)
     if not batch or not rows:
         raise RuntimeError("暂无导入数据，请先导入微信导出的 CSV。")
+    prompt = build_video_ai_prompt(batch, rows, start, end) if monitor_scope == "视频号" else build_ai_prompt(batch, rows)
     payload = {
         "model": model,
         "messages": [
             {"role": "system", "content": "你擅长公众号内容数据分析，回答务实、具体、可执行。"},
-            {"role": "user", "content": build_ai_prompt(batch, rows)},
+            {"role": "user", "content": prompt},
         ],
         "temperature": 0.3,
     }
@@ -595,6 +709,8 @@ def call_deepseek_analysis(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_
         "article_count": len(rows),
         "model": model,
         "analysis": content,
+        "start_date": start or None,
+        "end_date": end or None,
     }
 
 
@@ -991,6 +1107,8 @@ async function runAiAnalysis() {{
     const params = new URLSearchParams();
     if (objectSelect.value) params.set('object', objectSelect.value);
     if (scopeSelect.value) params.set('scope', scopeSelect.value);
+    if (startDate.value) params.set('start', startDate.value);
+    if (endDate.value) params.set('end', endDate.value);
     const response = await fetch(`/ai-analysis?${{params.toString()}}`, {{ method: 'POST' }});
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error(data.error || 'AI 分析请求失败');
@@ -1106,8 +1224,10 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             monitor_object = query.get("object", [DEFAULT_MONITOR_OBJECT])[0] or DEFAULT_MONITOR_OBJECT
             monitor_scope = query.get("scope", [DEFAULT_MONITOR_SCOPE])[0] or DEFAULT_MONITOR_SCOPE
+            start = query.get("start", [""])[0]
+            end = query.get("end", [""])[0]
             conn = connect()
-            result = save_ai_analysis(conn, call_deepseek_analysis(conn, monitor_object, monitor_scope))
+            result = save_ai_analysis(conn, call_deepseek_analysis(conn, monitor_object, monitor_scope, start, end))
             payload = json.dumps({"ok": True, **result}, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
         except Exception as exc:
