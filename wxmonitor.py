@@ -20,17 +20,39 @@ DOWNLOAD_DIR = DATA_DIR / "downloads"
 DB_PATH = DATA_DIR / "wxmonitor.sqlite"
 ENV_PATH = ROOT / "env.local"
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+DEFAULT_MONITOR_OBJECT = "第3种人"
+DEFAULT_MONITOR_SCOPE = "公众号"
+SCOPE_LABELS = {
+    "公众号": {
+        "item": "文章",
+        "title": "标题",
+        "primary": "阅读人数",
+        "shares": "分享人数",
+        "follows": "阅读后关注人数",
+        "delivery_rate": "送达阅读率",
+        "completion_rate": "阅读完成率",
+    },
+    "视频号": {
+        "item": "视频",
+        "title": "视频描述",
+        "primary": "播放量",
+        "shares": "分享量",
+        "follows": "关注量",
+        "delivery_rate": "推荐",
+        "completion_rate": "完播率",
+    },
+}
 
 DATE_KEYS = ("日期", "统计时间", "发表时间", "群发时间", "发布时间", "date", "ref_date")
-TITLE_KEYS = ("标题", "图文标题", "文章标题", "内容标题", "msg_title", "title")
-URL_KEYS = ("内容url", "内容URL", "内容链接", "原文链接", "链接", "url", "link", "content_url")
+TITLE_KEYS = ("标题", "图文标题", "文章标题", "内容标题", "视频描述", "msg_title", "title")
+URL_KEYS = ("内容url", "内容URL", "内容链接", "原文链接", "链接", "视频ID", "url", "link", "content_url")
 
 CORE_METRICS = [
-    ("readers", "阅读人数", ("阅读人数", "阅读用户数", "阅读人次")),
-    ("shares", "分享人数", ("分享人数", "分享用户数", "分享人次")),
-    ("follows", "阅读后关注人数", ("阅读后关注人数", "关注人数", "新增关注人数")),
-    ("delivery_read_rate", "送达阅读率", ("送达阅读率", "送达完成率", "送达转化率")),
-    ("completion_rate", "阅读完成率", ("阅读完成率", "完成阅读率", "读完率")),
+    ("readers", "阅读人数", ("阅读人数", "阅读用户数", "阅读人次", "播放量")),
+    ("shares", "分享人数", ("分享人数", "分享用户数", "分享人次", "分享量", "转发聊天和朋友圈")),
+    ("follows", "阅读后关注人数", ("阅读后关注人数", "关注人数", "新增关注人数", "关注量")),
+    ("delivery_read_rate", "送达阅读率", ("送达阅读率", "送达完成率", "送达转化率", "推荐")),
+    ("completion_rate", "阅读完成率", ("阅读完成率", "完成阅读率", "读完率", "完播率")),
 ]
 
 
@@ -53,6 +75,8 @@ def init_db(conn):
 
         CREATE TABLE IF NOT EXISTS import_batches (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            monitor_object TEXT NOT NULL DEFAULT '第3种人',
+            monitor_scope TEXT NOT NULL DEFAULT '公众号',
             source TEXT NOT NULL,
             source_hash TEXT NOT NULL,
             imported_at TEXT NOT NULL,
@@ -64,6 +88,8 @@ def init_db(conn):
 
         CREATE TABLE IF NOT EXISTS articles (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            monitor_object TEXT NOT NULL DEFAULT '第3种人',
+            monitor_scope TEXT NOT NULL DEFAULT '公众号',
             content_url TEXT NOT NULL UNIQUE,
             title TEXT,
             publish_date TEXT,
@@ -74,6 +100,8 @@ def init_db(conn):
         CREATE TABLE IF NOT EXISTS article_metrics_current (
             article_id INTEGER PRIMARY KEY,
             batch_id INTEGER NOT NULL,
+            monitor_object TEXT NOT NULL DEFAULT '第3种人',
+            monitor_scope TEXT NOT NULL DEFAULT '公众号',
             stat_date TEXT,
             title TEXT,
             readers REAL,
@@ -91,6 +119,8 @@ def init_db(conn):
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             batch_id INTEGER NOT NULL,
             article_id INTEGER NOT NULL,
+            monitor_object TEXT NOT NULL DEFAULT '第3种人',
+            monitor_scope TEXT NOT NULL DEFAULT '公众号',
             imported_at TEXT NOT NULL,
             stat_date TEXT,
             title TEXT,
@@ -122,7 +152,29 @@ def init_db(conn):
         CREATE INDEX IF NOT EXISTS idx_ai_analyses_created ON ai_analyses(created_at);
         """
     )
+    ensure_column(conn, "import_batches", "monitor_object", "TEXT NOT NULL DEFAULT '第3种人'")
+    ensure_column(conn, "import_batches", "monitor_scope", "TEXT NOT NULL DEFAULT '公众号'")
+    ensure_column(conn, "articles", "monitor_object", "TEXT NOT NULL DEFAULT '第3种人'")
+    ensure_column(conn, "articles", "monitor_scope", "TEXT NOT NULL DEFAULT '公众号'")
+    ensure_column(conn, "article_metrics_current", "monitor_object", "TEXT NOT NULL DEFAULT '第3种人'")
+    ensure_column(conn, "article_metrics_current", "monitor_scope", "TEXT NOT NULL DEFAULT '公众号'")
+    ensure_column(conn, "article_metric_snapshots", "monitor_object", "TEXT NOT NULL DEFAULT '第3种人'")
+    ensure_column(conn, "article_metric_snapshots", "monitor_scope", "TEXT NOT NULL DEFAULT '公众号'")
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_articles_object_scope ON articles(monitor_object, monitor_scope);
+        CREATE INDEX IF NOT EXISTS idx_batches_object_scope ON import_batches(monitor_object, monitor_scope);
+        CREATE INDEX IF NOT EXISTS idx_current_object_scope ON article_metrics_current(monitor_object, monitor_scope);
+        CREATE INDEX IF NOT EXISTS idx_snapshot_object_scope ON article_metric_snapshots(monitor_object, monitor_scope);
+        """
+    )
     conn.commit()
+
+
+def ensure_column(conn, table, column, definition):
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def decode_file(path):
@@ -222,67 +274,92 @@ def extract_metrics(row):
     return values
 
 
-def upsert_rows(conn, rows, source, source_hash, note=""):
+def detect_scope(rows):
+    keys = set()
+    for row in rows[:5]:
+        keys.update(row.keys())
+    normalized = {key.lower().replace(" ", "") for key in keys}
+    if {"视频id", "播放量"} & normalized or {"完播率", "平均播放时长"} & normalized:
+        return "视频号"
+    return DEFAULT_MONITOR_SCOPE
+
+
+def upsert_rows(conn, rows, source, source_hash, note="", monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scope=None):
     init_db(conn)
+    monitor_object = monitor_object or DEFAULT_MONITOR_OBJECT
+    monitor_scope = monitor_scope or detect_scope(rows)
     imported_at = dt.datetime.now().isoformat(timespec="seconds")
     cur = conn.execute(
         """
-        INSERT INTO import_batches(source, source_hash, imported_at, row_count, note)
-        VALUES(?,?,?,?,?)
+        INSERT INTO import_batches(monitor_object, monitor_scope, source, source_hash, imported_at, row_count, note)
+        VALUES(?,?,?,?,?,?,?)
         """,
-        (source, source_hash, imported_at, len(rows), note),
+        (monitor_object, monitor_scope, source, source_hash, imported_at, len(rows), note),
     )
     batch_id = cur.lastrowid
     inserted = 0
     updated = 0
     missing_url = 0
+    skipped_rows = 0
 
     for row in rows:
         title = first_value(row, TITLE_KEYS) or None
         stat_date = normalize_date(first_value(row, DATE_KEYS))
         content_url = first_value(row, URL_KEYS)
+        metrics = extract_metrics(row)
+        if not stat_date or not re.match(r"^\d{4}-\d{2}-\d{2}$", stat_date):
+            skipped_rows += 1
+            continue
+        if not content_url and all(value is None for value in metrics.values()):
+            skipped_rows += 1
+            continue
         if not content_url:
             missing_url += 1
             content_url = stable_fallback_url(row, title, stat_date)
 
-        existing = conn.execute("SELECT id FROM articles WHERE content_url=?", (content_url,)).fetchone()
+        existing = conn.execute(
+            "SELECT id FROM articles WHERE monitor_object=? AND monitor_scope=? AND content_url=?",
+            (monitor_object, monitor_scope, content_url),
+        ).fetchone()
         if existing:
             article_id = existing["id"]
             updated += 1
             conn.execute(
                 """
                 UPDATE articles
-                SET title=COALESCE(?, title), publish_date=COALESCE(?, publish_date), last_seen_at=?
+                SET title=COALESCE(?, title), publish_date=COALESCE(?, publish_date), last_seen_at=?,
+                    monitor_object=?, monitor_scope=?
                 WHERE id=?
                 """,
-                (title, stat_date, imported_at, article_id),
+                (title, stat_date, imported_at, monitor_object, monitor_scope, article_id),
             )
         else:
             cur = conn.execute(
                 """
-                INSERT INTO articles(content_url, title, publish_date, first_seen_at, last_seen_at)
-                VALUES(?,?,?,?,?)
+                INSERT INTO articles(monitor_object, monitor_scope, content_url, title, publish_date, first_seen_at, last_seen_at)
+                VALUES(?,?,?,?,?,?,?)
                 """,
-                (content_url, title, stat_date, imported_at, imported_at),
+                (monitor_object, monitor_scope, content_url, title, stat_date, imported_at, imported_at),
             )
             article_id = cur.lastrowid
             inserted += 1
 
-        metrics = extract_metrics(row)
         raw_json = json.dumps(row, ensure_ascii=False, sort_keys=True)
         current_args = (
-            article_id, batch_id, stat_date, title, metrics["readers"], metrics["shares"], metrics["follows"],
+            article_id, batch_id, monitor_object, monitor_scope, stat_date, title, metrics["readers"], metrics["shares"], metrics["follows"],
             metrics["delivery_read_rate"], metrics["completion_rate"], raw_json, imported_at,
         )
         conn.execute(
             """
             INSERT INTO article_metrics_current(
-                article_id, batch_id, stat_date, title, readers, shares, follows,
+                article_id, batch_id, monitor_object, monitor_scope, stat_date, title, readers, shares, follows,
                 delivery_read_rate, completion_rate, raw_json, updated_at
             )
-            VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(article_id) DO UPDATE SET
                 batch_id=excluded.batch_id,
+                monitor_object=excluded.monitor_object,
+                monitor_scope=excluded.monitor_scope,
                 stat_date=excluded.stat_date,
                 title=excluded.title,
                 readers=excluded.readers,
@@ -298,11 +375,13 @@ def upsert_rows(conn, rows, source, source_hash, note=""):
         conn.execute(
             """
             INSERT INTO article_metric_snapshots(
-                article_id, batch_id, stat_date, title, readers, shares, follows,
+                article_id, batch_id, monitor_object, monitor_scope, stat_date, title, readers, shares, follows,
                 delivery_read_rate, completion_rate, raw_json, imported_at
             )
-            VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(batch_id, article_id) DO UPDATE SET
+                monitor_object=excluded.monitor_object,
+                monitor_scope=excluded.monitor_scope,
                 stat_date=excluded.stat_date,
                 title=excluded.title,
                 readers=excluded.readers,
@@ -314,7 +393,7 @@ def upsert_rows(conn, rows, source, source_hash, note=""):
                 imported_at=excluded.imported_at
             """,
             (
-                article_id, batch_id, stat_date, title, metrics["readers"], metrics["shares"], metrics["follows"],
+                article_id, batch_id, monitor_object, monitor_scope, stat_date, title, metrics["readers"], metrics["shares"], metrics["follows"],
                 metrics["delivery_read_rate"], metrics["completion_rate"], raw_json, imported_at,
             ),
         )
@@ -330,10 +409,13 @@ def upsert_rows(conn, rows, source, source_hash, note=""):
         "inserted_articles": inserted,
         "updated_articles": updated,
         "missing_url": missing_url,
+        "skipped_rows": skipped_rows,
+        "monitor_object": monitor_object,
+        "monitor_scope": monitor_scope,
     }
 
 
-def import_csv(conn, path, note=None):
+def import_csv(conn, path, note=None, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scope=None):
     rows, encoding, source_hash = read_csv(path)
     return upsert_rows(
         conn,
@@ -341,6 +423,8 @@ def import_csv(conn, path, note=None):
         source=str(Path(path).resolve()),
         source_hash=source_hash,
         note=note or f"encoding={encoding}",
+        monitor_object=monitor_object,
+        monitor_scope=monitor_scope,
     )
 
 
@@ -357,15 +441,17 @@ def load_env(path=ENV_PATH):
     return env
 
 
-def latest_import_rows(conn):
+def latest_import_rows(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scope=DEFAULT_MONITOR_SCOPE):
     init_db(conn)
     batch = conn.execute(
         """
-        SELECT id, source, imported_at, row_count
+        SELECT id, monitor_object, monitor_scope, source, imported_at, row_count
         FROM import_batches
+        WHERE monitor_object=? AND monitor_scope=?
         ORDER BY id DESC
         LIMIT 1
-        """
+        """,
+        (monitor_object, monitor_scope),
     ).fetchone()
     if not batch:
         return None, []
@@ -390,7 +476,7 @@ def latest_import_rows(conn):
     return dict(batch), [dict(r) for r in rows]
 
 
-def latest_ai_analysis(conn):
+def latest_ai_analysis(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scope=DEFAULT_MONITOR_SCOPE):
     init_db(conn)
     row = conn.execute(
         """
@@ -404,9 +490,11 @@ def latest_ai_analysis(conn):
             b.imported_at AS batch_imported_at
         FROM ai_analyses ai
         JOIN import_batches b ON b.id = ai.batch_id
+        WHERE b.monitor_object=? AND b.monitor_scope=?
         ORDER BY ai.id DESC
         LIMIT 1
-        """
+        """,
+        (monitor_object, monitor_scope),
     ).fetchone()
     return dict(row) if row else None
 
@@ -465,13 +553,13 @@ def build_ai_prompt(batch, rows):
 """
 
 
-def call_deepseek_analysis(conn):
+def call_deepseek_analysis(conn, monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scope=DEFAULT_MONITOR_SCOPE):
     env = load_env()
     api_key = env.get("DEEPSEEK_API_KEY") or env.get("DEEPSEEK_API_KEY".lower())
     model = env.get("DEEPSEEK_MODEL", "deepseek-chat")
     if not api_key:
         raise RuntimeError("缺少 DEEPSEEK_API_KEY。请在 env.local 中写入：DEEPSEEK_API_KEY=你的key")
-    batch, rows = latest_import_rows(conn)
+    batch, rows = latest_import_rows(conn, monitor_object, monitor_scope)
     if not batch or not rows:
         raise RuntimeError("暂无导入数据，请先导入微信导出的 CSV。")
     payload = {
@@ -518,9 +606,11 @@ def parse_filters(path):
     start = query.get("start", [default_start])[0]
     end = query.get("end", [default_end])[0]
     period = query.get("period", ["month"])[0]
+    monitor_object = query.get("object", [DEFAULT_MONITOR_OBJECT])[0] or DEFAULT_MONITOR_OBJECT
+    monitor_scope = query.get("scope", [DEFAULT_MONITOR_SCOPE])[0] or DEFAULT_MONITOR_SCOPE
     if period not in {"month", "quarter", "year"}:
         period = "month"
-    return start, end, period
+    return start, end, period, monitor_object, monitor_scope
 
 
 def add_months(value, months):
@@ -543,6 +633,10 @@ def where_date_between(alias, column, start, end):
     return (" AND " + " AND ".join(clauses), params) if clauses else ("", params)
 
 
+def where_object_scope(alias, monitor_object, monitor_scope):
+    return f" AND {alias}.monitor_object=? AND {alias}.monitor_scope=?", [monitor_object, monitor_scope]
+
+
 def period_expr(period, column):
     if period == "quarter":
         return f"strftime('%Y', {column}) || '-Q' || ((CAST(strftime('%m', {column}) AS INTEGER) + 2) / 3)"
@@ -551,13 +645,27 @@ def period_expr(period, column):
     return f"strftime('%Y-%m', {column})"
 
 
-def dashboard_data(conn, start="", end="", period="month"):
+def dashboard_data(conn, start="", end="", period="month", monitor_object=DEFAULT_MONITOR_OBJECT, monitor_scope=DEFAULT_MONITOR_SCOPE):
     init_db(conn)
     current_where, current_params = where_date_between("c", "stat_date", start, end)
     snapshot_where, snapshot_params = where_date_between("s", "stat_date", start, end)
+    current_scope_where, current_scope_params = where_object_scope("c", monitor_object, monitor_scope)
+    snapshot_scope_where, snapshot_scope_params = where_object_scope("s", monitor_object, monitor_scope)
+    batch_scope_where, batch_scope_params = where_object_scope("import_batches", monitor_object, monitor_scope)
+    current_where += current_scope_where
+    current_params += current_scope_params
+    snapshot_where += snapshot_scope_where
+    snapshot_params += snapshot_scope_params
     batch_where = ""
-    batch_params = []
+    batch_params = batch_scope_params
     period_sql = period_expr(period, "s.stat_date")
+    available_objects = conn.execute(
+        "SELECT DISTINCT monitor_object FROM import_batches ORDER BY monitor_object"
+    ).fetchall()
+    available_scopes = conn.execute(
+        "SELECT DISTINCT monitor_scope FROM import_batches WHERE monitor_object=? ORDER BY monitor_scope",
+        (monitor_object,),
+    ).fetchall()
 
     summary = conn.execute(
         f"""
@@ -600,7 +708,7 @@ def dashboard_data(conn, start="", end="", period="month"):
         f"""
         SELECT id, source, imported_at, row_count, inserted_articles, updated_articles, note
         FROM import_batches
-        WHERE 1=1 {batch_where}
+        WHERE 1=1 {batch_scope_where}
         ORDER BY id DESC
         LIMIT 50
         """,
@@ -636,13 +744,16 @@ def dashboard_data(conn, start="", end="", period="month"):
                 "rate": None if base == 0 else (now - base) / base * 100,
             }
     return {
-        "filters": {"start": start, "end": end, "period": period},
+        "filters": {"start": start, "end": end, "period": period, "object": monitor_object, "scope": monitor_scope},
+        "available_objects": [r["monitor_object"] for r in available_objects],
+        "available_scopes": [r["monitor_scope"] for r in available_scopes],
+        "scope_labels": SCOPE_LABELS.get(monitor_scope, SCOPE_LABELS[DEFAULT_MONITOR_SCOPE]),
         "summary": dict(summary),
         "articles": [dict(r) for r in articles],
         "batches": [dict(r) for r in batches],
         "period_compare": [dict(r) for r in period_compare],
         "period_delta": period_delta,
-        "latest_ai_analysis": latest_ai_analysis(conn),
+        "latest_ai_analysis": latest_ai_analysis(conn, monitor_object, monitor_scope),
         "metrics": [{"field": field, "label": label} for field, label, _ in CORE_METRICS],
     }
 
@@ -707,6 +818,8 @@ def render_dashboard(data):
 </header>
 <main>
   <section class="toolbar">
+    <label>监测对象<select id="objectSelect"></select></label>
+    <label>监测范围<select id="scopeSelect"></select></label>
     <label>文章开始日期<input id="startDate" type="date"></label>
     <label>文章结束日期<input id="endDate" type="date"></label>
     <label>对比粒度<select id="period"><option value="month">月度</option><option value="quarter">季度</option><option value="year">年度</option></select></label>
@@ -720,7 +833,7 @@ def render_dashboard(data):
       <svg id="metricBars"></svg>
     </div>
     <div class="panel">
-      <h2>阅读人数 Top 15</h2>
+      <h2 id="topReadsTitle">阅读人数 Top 15</h2>
       <svg id="topReads"></svg>
     </div>
     <div class="panel wide">
@@ -743,7 +856,7 @@ def render_dashboard(data):
       <div class="table-wrap"><table id="articleTable"></table></div>
     </div>
     <div class="panel">
-      <h2>阅读完成率 Top 20</h2>
+      <h2 id="rateTitle">阅读完成率 Top 20</h2>
       <div class="table-wrap"><table id="rateTable"></table></div>
     </div>
     <div class="panel">
@@ -754,9 +867,12 @@ def render_dashboard(data):
 </main>
 <script>
 const DATA = {payload};
+const LABELS = DATA.scope_labels || {{}};
+const isVideoScope = (DATA.filters?.scope || '') === '视频号';
 const fmt = new Intl.NumberFormat('zh-CN', {{ maximumFractionDigits: 2 }});
 const pct = v => v == null ? '' : `${{fmt.format(v)}}%`;
 const num = v => v == null ? '' : fmt.format(v);
+const deliveryFmt = v => isVideoScope ? num(v) : pct(v);
 function esc(v) {{ return String(v ?? '').replace(/[&<>"']/g, s => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[s])); }}
 function table(id, cols, rows) {{
   document.getElementById(id).innerHTML = '<thead><tr>' + cols.map(c => `<th class="${{c[2] || ''}}">${{esc(c[0])}}</th>`).join('') + '</tr></thead><tbody>' +
@@ -858,6 +974,8 @@ function totalWithAverage(total, count) {{
 }}
 function applyFilters(reset=false) {{
   const params = new URLSearchParams();
+  if (!reset && objectSelect.value) params.set('object', objectSelect.value);
+  if (!reset && scopeSelect.value) params.set('scope', scopeSelect.value);
   if (!reset && startDate.value) params.set('start', startDate.value);
   if (!reset && endDate.value) params.set('end', endDate.value);
   if (!reset && period.value) params.set('period', period.value);
@@ -870,7 +988,10 @@ async function runAiAnalysis() {{
   result.className = 'ai-result loading';
   result.textContent = '正在调用 DeepSeek 分析最后一次导入的数据，请稍候...';
   try {{
-    const response = await fetch('/ai-analysis', {{ method: 'POST' }});
+    const params = new URLSearchParams();
+    if (objectSelect.value) params.set('object', objectSelect.value);
+    if (scopeSelect.value) params.set('scope', scopeSelect.value);
+    const response = await fetch(`/ai-analysis?${{params.toString()}}`, {{ method: 'POST' }});
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error(data.error || 'AI 分析请求失败');
     result.className = 'ai-result';
@@ -900,54 +1021,62 @@ function loadLatestAiAnalysis() {{
 }}
 function boot() {{
   const f = DATA.filters || {{}};
+  objectSelect.innerHTML = (DATA.available_objects?.length ? DATA.available_objects : [f.object || '第3种人']).map(x => `<option value="${{esc(x)}}">${{esc(x)}}</option>`).join('');
+  scopeSelect.innerHTML = (DATA.available_scopes?.length ? DATA.available_scopes : [f.scope || '公众号']).map(x => `<option value="${{esc(x)}}">${{esc(x)}}</option>`).join('');
+  objectSelect.value = f.object || '第3种人';
+  scopeSelect.value = f.scope || '公众号';
   startDate.value = f.start || '';
   endDate.value = f.end || '';
   period.value = f.period || 'month';
   applyBtn.onclick = () => applyFilters(false);
   resetBtn.onclick = () => applyFilters(true);
+  objectSelect.onchange = () => applyFilters(false);
+  scopeSelect.onchange = () => applyFilters(false);
   aiAnalyzeBtn.onclick = runAiAnalysis;
   loadLatestAiAnalysis();
   const s = DATA.summary || {{}};
+  topReadsTitle.textContent = `${{LABELS.primary || '阅读人数'}} Top 15`;
+  rateTitle.textContent = `${{LABELS.completion_rate || '阅读完成率'}} Top 20`;
   document.getElementById('stats').innerHTML = [
-    ['文章数', num(s.articles || 0)],
-    ['阅读人数', num(s.readers || 0)],
-    ['分享人数', num(s.shares || 0)],
-    ['阅读后关注人数', num(s.follows || 0)],
-    ['平均送达阅读率', pct(s.avg_delivery_read_rate)],
-    ['平均阅读完成率', pct(s.avg_completion_rate)]
+    [`${{LABELS.item || '文章'}}数`, num(s.articles || 0)],
+    [LABELS.primary || '阅读人数', num(s.readers || 0)],
+    [LABELS.shares || '分享人数', num(s.shares || 0)],
+    [LABELS.follows || '阅读后关注人数', num(s.follows || 0)],
+    [`平均${{LABELS.delivery_rate || '送达阅读率'}}`, deliveryFmt(s.avg_delivery_read_rate)],
+    [`平均${{LABELS.completion_rate || '阅读完成率'}}`, pct(s.avg_completion_rate)]
   ].map(x => `<div class="stat"><div class="label">${{x[0]}}</div><div class="value">${{esc(x[1])}}</div></div>`).join('');
   drawHorizontalBars('metricBars', [
-    {{ label:'阅读人数', value:s.readers || 0 }},
-    {{ label:'分享人数', value:s.shares || 0 }},
-    {{ label:'阅读后关注人数', value:s.follows || 0 }},
-    {{ label:'平均送达阅读率', value:s.avg_delivery_read_rate || 0 }},
-    {{ label:'平均阅读完成率', value:s.avg_completion_rate || 0 }}
+    {{ label:LABELS.primary || '阅读人数', value:s.readers || 0 }},
+    {{ label:LABELS.shares || '分享人数', value:s.shares || 0 }},
+    {{ label:LABELS.follows || '阅读后关注人数', value:s.follows || 0 }},
+    {{ label:`平均${{LABELS.delivery_rate || '送达阅读率'}}`, value:s.avg_delivery_read_rate || 0 }},
+    {{ label:`平均${{LABELS.completion_rate || '阅读完成率'}}`, value:s.avg_completion_rate || 0 }}
   ], r => r.label, r => r.value, '#177565');
   drawHorizontalBars('topReads', DATA.articles.slice(0, 15), r => r.title || r.content_url, r => r.readers || 0, '#2f5f9f');
   drawPeriodBars();
   table('periodTable', [
     ['时间段', r => r.period],
-    ['文章数', r => num(r.articles), 'num'],
-    ['阅读人数 / 平均值', r => totalWithAverage(r.readers || 0, r.articles || 0), 'num'],
-    ['分享人数 / 平均值', r => totalWithAverage(r.shares || 0, r.articles || 0), 'num'],
-    ['阅读后关注人数 / 平均值', r => totalWithAverage(r.follows || 0, r.articles || 0), 'num'],
-    ['平均送达阅读率', r => pct(r.avg_delivery_read_rate), 'num'],
-    ['平均阅读完成率', r => pct(r.avg_completion_rate), 'num']
+    [`${{LABELS.item || '文章'}}数`, r => num(r.articles), 'num'],
+    [`${{LABELS.primary || '阅读人数'}} / 平均值`, r => totalWithAverage(r.readers || 0, r.articles || 0), 'num'],
+    [`${{LABELS.shares || '分享人数'}} / 平均值`, r => totalWithAverage(r.shares || 0, r.articles || 0), 'num'],
+    [`${{LABELS.follows || '阅读后关注人数'}} / 平均值`, r => totalWithAverage(r.follows || 0, r.articles || 0), 'num'],
+    [`平均${{LABELS.delivery_rate || '送达阅读率'}}`, r => deliveryFmt(r.avg_delivery_read_rate), 'num'],
+    [`平均${{LABELS.completion_rate || '阅读完成率'}}`, r => pct(r.avg_completion_rate), 'num']
   ], DATA.period_compare || []);
   sortableTable('articleTable', [
-    ['标题', r => r.title || '', '', r => r.title || ''],
+    [LABELS.title || '标题', r => r.title || '', '', r => r.title || ''],
     ['文章日期', r => r.stat_date || '', '', r => r.stat_date || ''],
-    ['阅读人数', r => num(r.readers), 'num', r => r.readers ?? -Infinity],
-    ['分享人数', r => num(r.shares), 'num', r => r.shares ?? -Infinity],
-    ['阅读后关注人数', r => num(r.follows), 'num', r => r.follows ?? -Infinity],
-    ['送达阅读率', r => pct(r.delivery_read_rate), 'num', r => r.delivery_read_rate ?? -Infinity],
-    ['阅读完成率', r => pct(r.completion_rate), 'num', r => r.completion_rate ?? -Infinity],
+    [LABELS.primary || '阅读人数', r => num(r.readers), 'num', r => r.readers ?? -Infinity],
+    [LABELS.shares || '分享人数', r => num(r.shares), 'num', r => r.shares ?? -Infinity],
+    [LABELS.follows || '阅读后关注人数', r => num(r.follows), 'num', r => r.follows ?? -Infinity],
+    [LABELS.delivery_rate || '送达阅读率', r => deliveryFmt(r.delivery_read_rate), 'num', r => r.delivery_read_rate ?? -Infinity],
+    [LABELS.completion_rate || '阅读完成率', r => pct(r.completion_rate), 'num', r => r.completion_rate ?? -Infinity],
     ['内容 URL', r => `<a href="${{esc(r.content_url)}}" target="_blank" rel="noopener noreferrer">查看原文</a>`, 'url', r => r.content_url || '', true]
   ], DATA.articles);  table('rateTable', [
     ['标题', r => r.title || ''],
     ['阅读人数', r => num(r.readers), 'num'],
-    ['送达阅读率', r => pct(r.delivery_read_rate), 'num'],
-    ['阅读完成率', r => pct(r.completion_rate), 'num']
+    [LABELS.delivery_rate || '送达阅读率', r => deliveryFmt(r.delivery_read_rate), 'num'],
+    [LABELS.completion_rate || '阅读完成率', r => pct(r.completion_rate), 'num']
   ], DATA.articles.filter(r => r.completion_rate != null).sort((a,b) => b.completion_rate - a.completion_rate).slice(0,20));
   table('batchTable', [
     ['ID', r => r.id],
@@ -974,8 +1103,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         try:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            monitor_object = query.get("object", [DEFAULT_MONITOR_OBJECT])[0] or DEFAULT_MONITOR_OBJECT
+            monitor_scope = query.get("scope", [DEFAULT_MONITOR_SCOPE])[0] or DEFAULT_MONITOR_SCOPE
             conn = connect()
-            result = save_ai_analysis(conn, call_deepseek_analysis(conn))
+            result = save_ai_analysis(conn, call_deepseek_analysis(conn, monitor_object, monitor_scope))
             payload = json.dumps({"ok": True, **result}, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
         except Exception as exc:
@@ -987,16 +1119,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
-        start, end, period = parse_filters(self.path)
+        start, end, period, monitor_object, monitor_scope = parse_filters(self.path)
         if urllib.parse.urlparse(self.path).path.startswith("/data"):
-            payload = json.dumps(dashboard_data(connect(), start, end, period), ensure_ascii=False).encode("utf-8")
+            payload = json.dumps(
+                dashboard_data(connect(), start, end, period, monitor_object, monitor_scope),
+                ensure_ascii=False,
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
             return
-        page = render_dashboard(dashboard_data(connect(), start, end, period)).encode("utf-8")
+        page = render_dashboard(
+            dashboard_data(connect(), start, end, period, monitor_object, monitor_scope)
+        ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(page)))
@@ -1020,6 +1157,8 @@ def main(argv=None):
     p_import = sub.add_parser("import-csv")
     p_import.add_argument("path")
     p_import.add_argument("--note", default="")
+    p_import.add_argument("--object", default=DEFAULT_MONITOR_OBJECT, dest="monitor_object")
+    p_import.add_argument("--scope", choices=["公众号", "视频号"], default=None, dest="monitor_scope")
     p_serve = sub.add_parser("serve")
     p_serve.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
@@ -1027,7 +1166,7 @@ def main(argv=None):
         init_db(connect(args.db))
         print(f"SQLite 已初始化：{args.db}")
     elif args.cmd == "import-csv":
-        result = import_csv(connect(args.db), args.path, args.note)
+        result = import_csv(connect(args.db), args.path, args.note, args.monitor_object, args.monitor_scope)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif args.cmd == "serve":
         serve(args.port)

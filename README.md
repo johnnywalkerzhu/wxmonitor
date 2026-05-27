@@ -10,7 +10,12 @@
 C:\AItest\wxmonitor\data\wxmonitor.sqlite
 ```
 
-核心唯一标识是导出表里的“内容url / 内容URL / 内容链接 / 原文链接 / 链接 / url / link”等字段。重复导入同一篇文章时，会更新该文章的最新指标，同时在快照表里保留本次导入记录。
+数据按两级组织：
+
+- 第一级：监测对象，例如“第3种人”
+- 第二级：监测范围，目前支持“公众号”和“视频号”
+
+公众号数据的唯一标识是导出表里的“内容url / 内容URL / 内容链接 / 原文链接 / 链接 / url / link”等字段。视频号数据的唯一标识是“视频ID”。重复导入同一内容时，会更新该内容的最新指标，同时在快照表里保留本次导入记录。
 
 ## 导入数据
 
@@ -19,6 +24,13 @@ C:\AItest\wxmonitor\data\wxmonitor.sqlite
 ```powershell
 cd C:\AItest\wxmonitor
 python .\wxmonitor.py import-csv .\data\downloads\your-file.csv
+```
+
+指定监测对象和范围：
+
+```powershell
+python .\wxmonitor.py import-csv .\data\downloads\your-file.csv --object "第3种人" --scope "公众号"
+python .\wxmonitor.py import-csv ".\data\downloads\视频号动态数据明细.csv" --object "第3种人" --scope "视频号"
 ```
 
 如果微信导出的是 Excel，请先另存为 CSV 后导入。
@@ -46,6 +58,8 @@ http://127.0.0.1:8765
 - 阅读完成率
 
 页面支持按“文章日期”选择开始日期和结束日期，所有指标、表格、图表都会按这个时间范围刷新。
+
+页面顶部可以选择监测对象和监测范围。公众号使用阅读人数、分享人数、阅读后关注人数、送达阅读率、阅读完成率；视频号使用播放量、分享量、关注量、推荐、完播率。
 
 页面新增“时间段对比”模块，默认按文章日期做月度对比，也可以切换为季度或年度。对比维度包含文章数、阅读人数、分享人数、阅读后关注人数、平均送达阅读率、平均阅读完成率。
 
